@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using HtmlAgilityPack;
 
-namespace InstagramDownloader;
+namespace DownloadUtils;
 
 public static partial class Program
 {
