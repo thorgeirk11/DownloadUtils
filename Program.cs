@@ -418,6 +418,13 @@ public static partial class Program
     private static string NormalizeUrl(string url)
     {
         url = url.Trim();
+
+        // If input is just a shortcode (no slashes or protocol), convert to full URL
+        if (!url.Contains('/') && !url.Contains('.'))
+        {
+            url = $"https://www.instagram.com/p/{url}/";
+        }
+
         var qIndex = url.IndexOf('?');
         if (qIndex > 0) url = url[..qIndex];
         if (!url.EndsWith('/')) url += '/';
