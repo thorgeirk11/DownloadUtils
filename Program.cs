@@ -1,6 +1,7 @@
 ﻿using System.Net;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Web;
 using HtmlAgilityPack;
 
 namespace DownloadUtils;
@@ -111,9 +112,35 @@ public static partial class Program
 
         try
         {
-            var apiUrl = $"https://www.instagram.com/p/{shortcode}/?__a=1&__d=dis";
-            var request = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+            // First visit Instagram to get CSRF token cookie
+            var pageRequest = new HttpRequestMessage(HttpMethod.Get, "https://www.instagram.com/");
+            var pageResponse = await Http.SendAsync(pageRequest);
+
+            string? csrfToken = null;
+            if (pageResponse.Headers.TryGetValues("Set-Cookie", out var cookies))
+            {
+                foreach (var cookie in cookies)
+                {
+                    var match = CsrfTokenRegex().Match(cookie);
+                    if (match.Success)
+                    {
+                        csrfToken = match.Groups[1].Value;
+                        break;
+                    }
+                }
+            }
+
+            // Use GraphQL query endpoint with doc_id
+            var variables = JsonSerializer.Serialize(new { shortcode });
+            var body = $"doc_id=8845758582119845&variables={Uri.EscapeDataString(variables)}";
+
+            var request = new HttpRequestMessage(HttpMethod.Post, "https://www.instagram.com/graphql/query/");
+            request.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
             request.Headers.Add("X-IG-App-ID", "936619743392459");
+            request.Headers.Add("X-Requested-With", "XMLHttpRequest");
+            request.Headers.Add("Referer", "https://www.instagram.com/");
+            if (csrfToken != null)
+                request.Headers.Add("X-CSRFToken", csrfToken);
 
             var sessionId = Environment.GetEnvironmentVariable("IG_SESSION_ID");
             if (!string.IsNullOrEmpty(sessionId))
@@ -128,10 +155,17 @@ public static partial class Program
             var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("graphql", out var graphql) &&
-                graphql.TryGetProperty("shortcode_media", out var media))
+            // Parse response: data.xdt_shortcode_media
+            if (root.TryGetProperty("data", out var data) &&
+                data.TryGetProperty("xdt_shortcode_media", out var media))
             {
-                items = ExtractFromShortcodeMedia(media);
+                items = ExtractFromXdtMedia(media);
+            }
+            // Legacy format fallback
+            else if (root.TryGetProperty("graphql", out var graphql) &&
+                graphql.TryGetProperty("shortcode_media", out var legacyMedia))
+            {
+                items = ExtractFromShortcodeMedia(legacyMedia);
             }
             else if (root.TryGetProperty("items", out var apiItems) && apiItems.GetArrayLength() > 0)
             {
@@ -144,6 +178,50 @@ public static partial class Program
         }
 
         return items;
+    }
+
+    private static List<MediaItem> ExtractFromXdtMedia(JsonElement media)
+    {
+        var items = new List<MediaItem>();
+        var typename = media.GetProperty("__typename").GetString() ?? "";
+
+        if (typename.Contains("Sidecar", StringComparison.OrdinalIgnoreCase))
+        {
+            if (media.TryGetProperty("edge_sidecar_to_children", out var sidecar) &&
+                sidecar.TryGetProperty("edges", out var edges))
+            {
+                foreach (var edge in edges.EnumerateArray())
+                {
+                    var node = edge.GetProperty("node");
+                    items.Add(ExtractSingleXdtMedia(node));
+                }
+            }
+        }
+        else
+        {
+            items.Add(ExtractSingleXdtMedia(media));
+        }
+
+        return items;
+    }
+
+    private static MediaItem ExtractSingleXdtMedia(JsonElement node)
+    {
+        if (node.TryGetProperty("is_video", out var isVideoProp) && isVideoProp.GetBoolean())
+        {
+            if (node.TryGetProperty("video_url", out var videoUrl))
+            {
+                return new MediaItem(videoUrl.GetString()!, MediaType.Video);
+            }
+        }
+
+        if (node.TryGetProperty("display_url", out var displayUrl))
+        {
+            return new MediaItem(displayUrl.GetString()!, MediaType.Image);
+        }
+
+        var thumbnailSrc = node.GetProperty("thumbnail_src").GetString()!;
+        return new MediaItem(thumbnailSrc, MediaType.Image);
     }
 
     private static List<MediaItem> ExtractFromShortcodeMedia(JsonElement media)
@@ -236,7 +314,7 @@ public static partial class Program
             var videoMeta = doc.DocumentNode.SelectSingleNode("//meta[@property='og:video']");
             if (videoMeta != null)
             {
-                var videoUrl = videoMeta.GetAttributeValue("content", "");
+                var videoUrl = HttpUtility.HtmlDecode(videoMeta.GetAttributeValue("content", ""));
                 if (!string.IsNullOrEmpty(videoUrl))
                 {
                     items.Add(new MediaItem(videoUrl, MediaType.Video));
@@ -247,7 +325,7 @@ public static partial class Program
             var imageMeta = doc.DocumentNode.SelectSingleNode("//meta[@property='og:image']");
             if (imageMeta != null)
             {
-                var imageUrl = imageMeta.GetAttributeValue("content", "");
+                var imageUrl = HttpUtility.HtmlDecode(imageMeta.GetAttributeValue("content", ""));
                 if (!string.IsNullOrEmpty(imageUrl))
                 {
                     items.Add(new MediaItem(imageUrl, MediaType.Image));
@@ -322,7 +400,16 @@ public static partial class Program
 
     private static async Task DownloadFile(string mediaUrl, string filePath)
     {
-        using var response = await Http.GetAsync(mediaUrl);
+        using var handler = new HttpClientHandler
+        {
+            AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate,
+            AllowAutoRedirect = true
+        };
+        using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(60) };
+        client.DefaultRequestHeaders.Add("User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+        using var response = await client.GetAsync(mediaUrl);
         response.EnsureSuccessStatusCode();
         await using var fileStream = File.Create(filePath);
         await response.Content.CopyToAsync(fileStream);
@@ -357,11 +444,13 @@ public static partial class Program
 
         var client = new HttpClient(handler);
         client.DefaultRequestHeaders.Add("User-Agent",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
         client.DefaultRequestHeaders.Add("Accept",
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8");
         client.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.5");
         client.DefaultRequestHeaders.Add("Sec-Fetch-Mode", "navigate");
+        client.DefaultRequestHeaders.Add("Sec-Fetch-Site", "none");
+        client.DefaultRequestHeaders.Add("Sec-Fetch-Dest", "document");
         client.Timeout = TimeSpan.FromSeconds(60);
 
         return client;
@@ -378,6 +467,9 @@ public static partial class Program
 
     [GeneratedRegex(@"instagram\.com/(?:p|reel|reels|tv)/([\w-]+)")]
     private static partial Regex ShortcodeRegex();
+
+    [GeneratedRegex(@"csrftoken=([^;]+)")]
+    private static partial Regex CsrfTokenRegex();
 }
 
 public record MediaItem(string Url, MediaType Type);
